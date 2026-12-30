@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import threading
 import time
 from urllib.parse import urljoin, urlsplit
 
@@ -119,6 +120,13 @@ def normalize_source(item):
             return 0
         return number if 0 <= number <= 9999 else 0
 
+    def rating_value(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0
+        return round(number, 1) if 0 <= number <= 10 else 0
+
     return {
         "name": name[:120],
         "url": url,
@@ -131,10 +139,135 @@ def normalize_source(item):
         "show": str(item.get("show") or "").strip()[:120],
         "season": small_int(item.get("season")),
         "episode": small_int(item.get("episode")),
+        "title_en": str(item.get("title_en") or "").strip()[:160],
+        "title_ar": str(item.get("title_ar") or "").strip()[:160],
+        "year": small_int(item.get("year")),
+        "rating": rating_value(item.get("rating")),
+        "plot_ar": str(item.get("plot_ar") or "").strip()[:2000],
+        "plot_en": str(item.get("plot_en") or "").strip()[:2000],
+        "site": str(item.get("site") or "").strip()[:120],
     }
 
 
 _db_ready = False
+
+
+SYNC_INTERVAL = 24 * 3600
+
+
+def apply_seed_metadata():
+    """Fill missing title metadata from sources.json (matched by URL)."""
+    try:
+        with open(SOURCES_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, list):
+        return 0
+    seeds = {}
+    for item in data:
+        if isinstance(item, dict) and item.get("url") and (item.get("title_en") or item.get("title_ar") or item.get("logo")):
+            seeds[str(item["url"]).strip()] = item
+    if not seeds:
+        return 0
+    changed = 0
+    for src in storage.list_sources():
+        seed = seeds.get(src.get("url"))
+        if not seed:
+            continue
+        fields = {
+            "title_en": seed.get("title_en") or "",
+            "title_ar": seed.get("title_ar") or "",
+            "year": seed.get("year") or 0,
+            "rating": seed.get("rating") or 0,
+            "plot_ar": seed.get("plot_ar") or "",
+            "plot_en": seed.get("plot_en") or "",
+            "site": seed.get("site") or "",
+            "logo": seed.get("logo") or "",
+        }
+        if seed.get("group") and src.get("group") in ("", "أفلام", "مسلسلات", "مصدر"):
+            fields["grp"] = seed.get("group")
+        if storage.update_source_meta(src["id"], fields):
+            changed += 1
+    return changed
+
+
+def sync_catalog(force=False):
+    """Daily refresh of the cloud catalog metadata (licensed sources)."""
+    if not ensure_db():
+        return {"ok": False, "error": "database_unavailable"}
+    try:
+        last = float(storage.get_meta("last_sync", "0") or 0)
+    except ValueError:
+        last = 0
+    now = time.time()
+    if not force and last and now - last < SYNC_INTERVAL:
+        return {"ok": True, "skipped": True, "last_sync": last}
+    refreshed = apply_seed_metadata()
+    archive_filled = 0
+    for src in storage.list_sources():
+        if src.get("kind") != "movies" or not src.get("url"):
+            continue
+        if src.get("plot_en") and src.get("plot_ar") and src.get("logo"):
+            continue
+        match = re.search(r"archive\.org/\d*/items/([^/]+)", src["url"])
+        if not match:
+            continue
+        try:
+            meta = requests.get("https://archive.org/metadata/" + match.group(1),
+                                headers=upstream_headers(), timeout=(5, 10)).json()
+            info = (meta or {}).get("metadata") or {}
+            desc = info.get("description") or ""
+            if isinstance(desc, list):
+                desc = " ".join(str(x) for x in desc)
+            desc = re.sub(r"<[^>]+>", " ", str(desc))
+            desc = re.sub(r"\s+", " ", desc).strip()
+            fields = {
+                "title_en": str(info.get("title") or "")[:160],
+                "plot_en": desc[:2000],
+                "year": int(str(info.get("date") or info.get("year") or "0")[:4] or 0) if str(info.get("date") or info.get("year") or "").strip("0") else 0,
+            }
+            if storage.update_source_meta(src["id"], fields):
+                archive_filled += 1
+        except Exception:
+            continue
+    for site in storage.list_sites():
+        try:
+            storage.update_site(site["id"], {"last_sync": now})
+        except Exception:
+            continue
+    storage.set_meta("last_sync", now)
+    if refreshed or archive_filled:
+        try:
+            with storage._lock:
+                conn = storage._connect()
+                try:
+                    storage._bump(conn)
+                    conn.commit()
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+    clear_catalog_cache()
+    return {"ok": True, "last_sync": now, "refreshed": refreshed, "archive_filled": archive_filled}
+
+
+_sync_thread_started = False
+
+
+def start_sync_thread():
+    global _sync_thread_started
+    if _sync_thread_started:
+        return
+    _sync_thread_started = True
+    def loop():
+        while True:
+            time.sleep(120)
+            try:
+                sync_catalog()
+            except Exception:
+                app.logger.exception("auto catalog sync failed")
+    threading.Thread(target=loop, name="toby-catalog-sync", daemon=True).start()
 
 
 def ensure_db():
@@ -142,8 +275,17 @@ def ensure_db():
     if not _db_ready:
         try:
             storage.init_db()
-            storage.import_legacy_json(SOURCES_FILE)
+            imported = storage.import_legacy_json(SOURCES_FILE)
+            apply_seed_metadata()
+            if imported:
+                clear_catalog_cache()
+            if not storage.list_sites():
+                storage.add_site({"name": "Internet Archive (محتوى مرخّص CC/ملك عام)",
+                                  "url": "https://archive.org", "kind": "licensed",
+                                  "notes": "أفلام ومسلسلات برخص Creative Commons أو ملك عام"})
+            storage.set_meta("sync_interval", SYNC_INTERVAL)
             _db_ready = True
+            start_sync_thread()
         except Exception:
             app.logger.exception("database init failed")
     return _db_ready
@@ -279,7 +421,7 @@ def fetch_playlist(url, referer="", user_agent=""):
 def index():
     return jsonify({
         "service": "TOBY stream relay",
-        "endpoints": ["/health", "/playlist?url=", "/stream?u=", "/app.m3u", "/api/sources", "/api/site", "/api/version", "/api/backup", "/admin"],
+        "endpoints": ["/health", "/playlist?url=", "/stream?u=", "/app.m3u", "/api/catalog", "/api/sources", "/api/sites", "/api/site", "/api/version", "/api/sync", "/api/backup", "/admin"],
         "storage": storage.ENGINE,
         "auth_required": bool(TOKEN),
         "allowlist": sorted(ALLOWED_HOSTS),
@@ -627,6 +769,224 @@ def api_backup():
                     headers={"Content-Disposition": 'attachment; filename="' + name + '"', "Cache-Control": "no-store"})
 
 
+def split_genres(value):
+    return [g.strip() for g in re.split(r"[,،|/]", value or "") if g.strip()]
+
+
+def public_server(row):
+    return {
+        "id": row["id"],
+        "name": row.get("name") or row.get("title_en") or "",
+        "url": row["url"],
+        "referer": row.get("referer") or "",
+        "user_agent": row.get("user_agent") or "",
+    }
+
+
+def build_catalog():
+    """Group movie/series sources into catalog cards with seasons, episodes and servers."""
+    rows = storage.list_sources() if ensure_db() else []
+    movies, series = {}, {}
+    genres, years = set(), set()
+    servers_count = 0
+    for row in rows:
+        if row.get("kind") != "movies":
+            continue
+        row_genres = [g for g in split_genres(row.get("group")) if g not in ("أفلام", "مسلسلات")]
+        genres.update(row_genres)
+        server = public_server(row)
+        servers_count += 1
+        is_series = row.get("type") == "series" or (row.get("show") and row.get("type") != "movie")
+        if is_series and row.get("show"):
+            show = row["show"]
+            entry = series.get(show)
+            if not entry:
+                entry = {
+                    "id": "series:" + show, "type": "series", "show": show,
+                    "title_en": row.get("title_en") or show, "title_ar": row.get("title_ar") or "",
+                    "year": int(row.get("year") or 0), "rating": float(row.get("rating") or 0),
+                    "genres": list(row_genres), "plot_ar": row.get("plot_ar") or "", "plot_en": row.get("plot_en") or "",
+                    "poster": row.get("logo") or "", "site": row.get("site") or "", "episodes": [],
+                }
+                series[show] = entry
+            for key in ("title_en", "title_ar", "plot_ar", "plot_en", "poster", "site"):
+                source_key = "logo" if key == "poster" else key
+                if not entry.get(key) and row.get(source_key):
+                    entry[key] = row.get(source_key)
+            if not entry["year"]:
+                entry["year"] = int(row.get("year") or 0)
+            if not entry["rating"]:
+                entry["rating"] = float(row.get("rating") or 0)
+            if not entry["genres"]:
+                entry["genres"] = list(row_genres)
+            if not entry["title_ar"]:
+                entry["title_ar"] = entry["title_en"]
+            season = int(row.get("season") or 1)
+            episode_no = int(row.get("episode") or 1)
+            ep = next((x for x in entry["episodes"] if x["season"] == season and x["episode"] == episode_no), None)
+            if not ep:
+                ep = {"id": "%s-s%de%d" % (entry["id"], season, episode_no), "season": season, "episode": episode_no,
+                      "name": "الموسم %d — الحلقة %d" % (season, episode_no), "servers": []}
+                entry["episodes"].append(ep)
+            ep["servers"].append(server)
+            if entry["year"]:
+                years.add(entry["year"])
+        else:
+            key = (row.get("title_en") or row.get("name") or "").strip().lower()
+            entry = movies.get(key)
+            if not entry:
+                entry = {
+                    "id": "movie:" + key.replace(" ", "-"), "type": "movie",
+                    "title_en": row.get("title_en") or row.get("name") or "", "title_ar": row.get("title_ar") or "",
+                    "year": int(row.get("year") or 0), "rating": float(row.get("rating") or 0),
+                    "genres": list(row_genres), "plot_ar": row.get("plot_ar") or "", "plot_en": row.get("plot_en") or "",
+                    "poster": row.get("logo") or "", "site": row.get("site") or "", "servers": [],
+                }
+                movies[key] = entry
+            for skey in ("title_ar", "plot_ar", "plot_en", "poster", "site"):
+                source_key = "logo" if skey == "poster" else skey
+                if not entry.get(skey) and row.get(source_key):
+                    entry[skey] = row.get(source_key)
+            if not entry["title_ar"]:
+                entry["title_ar"] = entry["title_en"] or row.get("name") or ""
+            if not entry["year"]:
+                entry["year"] = int(row.get("year") or 0)
+            if not entry["rating"]:
+                entry["rating"] = float(row.get("rating") or 0)
+            if not entry["genres"]:
+                entry["genres"] = list(row_genres)
+            entry["servers"].append(server)
+            if entry["year"]:
+                years.add(entry["year"])
+    items = list(movies.values()) + list(series.values())
+    for item in items:
+        if item["type"] == "series":
+            item["episodes"].sort(key=lambda x: (x["season"], x["episode"]))
+            item["seasons"] = sorted({x["season"] for x in item["episodes"]})
+            item["servers_count"] = sum(len(x["servers"]) for x in item["episodes"])
+        else:
+            item["servers_count"] = len(item["servers"])
+    return {"items": items, "genres": sorted(genres), "years": sorted(years, reverse=True),
+            "counts": {"movie": len(movies), "series": len(series), "servers": servers_count}}
+
+
+def parse_positive_int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+@app.get("/api/catalog")
+def api_catalog():
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    if not ensure_db():
+        return jsonify({"error": "database_unavailable"}), 503
+    try:
+        data = build_catalog()
+        items = data["items"]
+        kind = (request.args.get("type") or "").strip().lower()
+        if kind in ("movie", "movies", "film"):
+            kind = "movie"
+        elif kind in ("series", "tv", "show"):
+            kind = "series"
+        else:
+            kind = ""
+        q = (request.args.get("q") or "").strip().lower()
+        genre = (request.args.get("genre") or "").strip()
+        year = parse_positive_int(request.args.get("year"))
+        sort = (request.args.get("sort") or "newest").strip().lower()
+        if kind:
+            items = [x for x in items if x["type"] == kind]
+        if genre:
+            items = [x for x in items if genre in x.get("genres", [])]
+        if year:
+            items = [x for x in items if x.get("year") == year]
+        if q:
+            items = [x for x in items if q in (str(x.get("title_en") or "") + " " + str(x.get("title_ar") or "") + " " + str(x.get("show") or "") + " " + " ".join(x.get("genres", []))).lower()]
+        if sort == "rating":
+            items.sort(key=lambda x: (-float(x.get("rating") or 0), -(int(x.get("year") or 0))))
+        elif sort == "year":
+            items.sort(key=lambda x: (-(int(x.get("year") or 0)), str(x.get("title_en") or "")))
+        elif sort == "title":
+            items.sort(key=lambda x: str(x.get("title_en") or x.get("show") or "").lower())
+        try:
+            last_sync = float(storage.get_meta("last_sync", "0") or 0)
+        except ValueError:
+            last_sync = 0
+        return jsonify({
+            "items": items, "genres": data["genres"], "years": data["years"], "counts": data["counts"],
+            "revision": storage.revision(), "sync_interval": SYNC_INTERVAL, "last_sync": last_sync,
+            "next_sync": (last_sync + SYNC_INTERVAL) if last_sync else 0,
+        })
+    except Exception:
+        app.logger.exception("catalog api failed")
+        return jsonify({"error": "database_error"}), 500
+
+
+@app.route("/api/sites", methods=["GET", "POST", "OPTIONS"])
+def api_sites():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    if not ensure_db():
+        return jsonify({"error": "database_unavailable"}), 503
+    try:
+        if request.method == "GET":
+            return jsonify({"sites": storage.list_sites(), "revision": storage.revision()})
+        payload = request.get_json(silent=True) or {}
+        name = str(payload.get("name") or "").strip()
+        url = str(payload.get("url") or "").strip()
+        if not name:
+            return jsonify({"error": "missing_name"}), 400
+        if url and not re.match(r"^https?://", url, re.IGNORECASE):
+            return jsonify({"error": "invalid_url"}), 400
+        saved = storage.add_site({"name": name, "url": url, "kind": payload.get("kind") or "licensed",
+                                  "notes": payload.get("notes") or "", "enabled": payload.get("enabled", True)})
+        return jsonify({"sites": storage.list_sites(), "added": saved, "revision": storage.revision()})
+    except Exception:
+        app.logger.exception("sites api failed")
+        return jsonify({"error": "database_error"}), 500
+
+
+@app.route("/api/sites/<site_id>", methods=["PUT", "DELETE", "OPTIONS"])
+def api_site_item(site_id):
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    if not ensure_db():
+        return jsonify({"error": "database_unavailable"}), 503
+    try:
+        if request.method == "DELETE":
+            if not storage.delete_site(site_id):
+                return jsonify({"error": "not_found"}), 404
+            return jsonify({"sites": storage.list_sites(), "revision": storage.revision()})
+        payload = request.get_json(silent=True) or {}
+        updated = storage.update_site(site_id, payload)
+        if not updated:
+            return jsonify({"error": "not_found"}), 404
+        return jsonify({"sites": storage.list_sites(), "updated": updated, "revision": storage.revision()})
+    except Exception:
+        app.logger.exception("site item api failed")
+        return jsonify({"error": "database_error"}), 500
+
+
+@app.route("/api/sync", methods=["POST", "OPTIONS"])
+def api_sync():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not authorized():
+        return jsonify({"error": "unauthorized"}), 401
+    result = sync_catalog(force=True)
+    if not result.get("ok"):
+        return jsonify({"error": result.get("error") or "sync_failed"}), 503
+    return jsonify(result)
+
+
 ADMIN_HTML = """<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>مصادر TOBY TV</title>
@@ -671,8 +1031,17 @@ button.del{background:#4a2525;color:#ffd7d7;padding:5px 10px;margin:0}
 <label>Referer (اختياري)</label><input id="referer" placeholder="https://example.com/">
 <button id="add">إضافة المصدر</button>
 <div id="state"></div>
+<h2 style="color:#ffd35e;font-size:17px;margin:22px 0 4px">مواقع المصادر المرخّصة</h2>
+<p style="font-size:13px;color:#cbbf9f;margin:0">سجّل المواقع التي تملك ترخيص المحتوى منها. تُحفظ في قاعدة البيانات وتُحدَّث حالتها مع المزامنة اليومية.</p>
+<label>اسم الموقع</label><input id="stName" placeholder="مثال: Internet Archive">
+<label>رابط الموقع</label><input id="stUrl" placeholder="https://archive.org">
+<label>ملاحظات (اختياري)</label><input id="stNotes" placeholder="ترخيص CC / ملك عام">
+<button id="addSiteBtn">＋ إضافة الموقع</button>
+<div id="stState"></div>
+<div id="siteList"></div>
 <h2 style="color:#ffd35e;font-size:17px;margin:22px 0 4px">المصادر الحالية</h2>
 <button id="backup" style="background:#2a3546;color:#dbe8ff">تنزيل نسخة احتياطية (JSON)</button>
+<button id="syncNow" style="background:#2a3546;color:#dbe8ff">↻ مزامنة الكتالوج الآن</button>
 <div id="list"></div>
 </main><script>
 const $=s=>document.getElementById(s);
@@ -749,6 +1118,30 @@ $('add').onclick=async()=>{
  if(!body.url){setState('أدخل الرابط أولاً');return;}
  try{const j=await api('POST',body);setState('تمت الإضافة: '+j.added.name);$('url').value='';$('name').value='';refresh();}catch(err){setState('خطأ: '+err.message);}
 };
+async function refreshSites(){
+ if(!token()){$('siteList').innerHTML='';return;}
+ try{
+  const r=await fetch('/api/sites?token='+encodeURIComponent(token()));
+  const j=await r.json();
+  if(!r.ok)throw Error(j.error||('HTTP '+r.status));
+  $('siteList').innerHTML=(j.sites||[]).map(s=>`<div class="row"><div><b>${esc(s.name)}</b><small>${esc(s.url||'')}</small><small>${esc(s.notes||'')}</small></div><button class="del" data-site="${esc(s.id)}">حذف</button></div>`).join('')||'<p>لا توجد مواقع بعد.</p>';
+ }catch(e){$('stState').textContent='تعذّر تحميل المواقع: '+e.message;}
+}
+$('siteList').onclick=async e=>{
+ const b=e.target.closest('button[data-site]');if(!b)return;
+ if(!confirm('حذف هذا الموقع؟'))return;
+ try{await api('DELETE','/api/sites/'+encodeURIComponent(b.dataset.site));$('stState').textContent='تم حذف الموقع';refreshSites();}catch(err){$('stState').textContent='خطأ: '+err.message;}
+};
+$('addSiteBtn').onclick=async()=>{
+ const name=$('stName').value.trim(),url=$('stUrl').value.trim();
+ if(!name){$('stState').textContent='أدخل اسم الموقع';return;}
+ if(url&&url.indexOf('http://')!==0&&url.indexOf('https://')!==0){$('stState').textContent='رابط الموقع يجب أن يبدأ بـ http:// أو https://';return;}
+ try{await api('POST','/api/sites',{name,url,notes:$('stNotes').value.trim()});$('stState').textContent='تمت إضافة الموقع';$('stName').value='';$('stUrl').value='';$('stNotes').value='';refreshSites();}catch(err){$('stState').textContent='خطأ: '+err.message;}
+};
+$('syncNow').onclick=async()=>{
+ try{const r=await api('POST','/api/sync',{});$('state').textContent='تمت المزامنة. آخر تحديث: '+(r.last_sync?new Date(r.last_sync*1000).toLocaleString('ar-SA'):'');refresh();refreshSites();}catch(err){$('state').textContent='خطأ: '+err.message;}
+};
+const baseRefresh=refresh;refresh=async()=>{await baseRefresh();refreshSites();};
 if(token())refresh();
 </script></body></html>"""
 
