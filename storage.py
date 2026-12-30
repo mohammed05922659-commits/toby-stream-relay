@@ -276,7 +276,13 @@ def update_source_meta(source_id, fields):
             existing = dict(zip(cols, row))
             updates = {}
             for key in allowed:
-                if key in fields and not existing.get(key) and fields.get(key):
+                if key not in fields or not fields.get(key):
+                    continue
+                current = existing.get(key)
+                if key == "grp":
+                    if current in (None, "", "أفلام", "مسلسلات", "مصدر"):
+                        updates[key] = fields[key]
+                elif not current:
                     updates[key] = fields[key]
             if not updates:
                 return False
