@@ -261,6 +261,9 @@ def fetch_playlist(url, referer="", user_agent=""):
     try:
         if upstream.status_code >= 400:
             raise RelayError("upstream_status_" + str(upstream.status_code), 502)
+        ctype = (upstream.headers.get("Content-Type") or "").lower()
+        if ctype.startswith(("video/", "audio/", "image/")):
+            raise RelayError("not_a_playlist", 502)
         body = upstream.raw.read(MAX_PLAYLIST_BYTES + 1, decode_content=True)
         if len(body) > MAX_PLAYLIST_BYTES:
             raise RelayError("playlist_too_large", 502)
@@ -419,7 +422,7 @@ def build_catalog(base, kind=""):
         try:
             text, final_url = fetch_playlist(source["url"], source["referer"], source["user_agent"])
         except RelayError as exc:
-            if exc.message != "not_a_playlist":
+            if exc.message not in ("not_a_playlist", "playlist_too_large"):
                 continue
             lines.append(catalog_entry(source, base))
             lines.append(proxy_url(source["url"], base, source["referer"], source["user_agent"]))
